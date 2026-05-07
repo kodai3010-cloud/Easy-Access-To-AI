@@ -1,0 +1,79 @@
+# ============================================================
+# External AI Brain — .gitignore
+# ============================================================
+
+# ── AI モデル (大容量バイナリ) ──────────────────────────────
+*.gguf
+*.ggml
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.tflite
+*.mlmodel
+models/
+weights/
+checkpoints/
+
+# ── Python 仮想環境 & キャッシュ ────────────────────────────
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+pip-wheel-metadata/
+*.whl
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+htmlcov/
+.coverage
+*.cover
+
+# ── Rust / Cargo ────────────────────────────────────────────
+target/
+Cargo.lock          # ライブラリクレートのみ除外（バイナリは含めてもよい）
+**/*.rs.bk
+
+# ── 機密ファイル ─────────────────────────────────────────────
+.env
+.env.*
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.der
+config/local.toml
+config/secrets.toml
+
+# ── 入力データ (PDFや機密ドキュメント) ─────────────────────
+data/input/
+data/raw/
+*.pdf
+
+# ── ログ / 一時ファイル ──────────────────────────────────────
+logs/
+*.log
+*.tmp
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ── IDE / エディタ ───────────────────────────────────────────
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace
+
+# ── ドキュメント生成物 ───────────────────────────────────────
+docs/_build/
+site/
