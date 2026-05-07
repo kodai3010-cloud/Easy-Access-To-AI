@@ -62,6 +62,8 @@ class LLMEngine:
         user_message: str,
         max_tokens: int = 2048,
         temperature: float = 0.25,
+        repeat_penalty: float = 1.15,
+        top_p: float = 0.9,
     ) -> Iterator[str]:
         """テキストをトークン単位でストリームする。"""
         if self._llm is None:
@@ -73,6 +75,8 @@ class LLMEngine:
             ],
             max_tokens=max_tokens,
             temperature=temperature,
+            repeat_penalty=repeat_penalty,
+            top_p=top_p,
             stream=True,
         ):
             token = chunk["choices"][0].get("delta", {}).get("content", "")

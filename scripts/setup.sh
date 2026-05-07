@@ -9,6 +9,15 @@ cd "$ROOT/inference"
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
+
+# llama-cpp-python は Apple Silicon (Metal GPU) 対応版を優先インストール
+if [[ "$(uname -m)" == "arm64" && "$(uname)" == "Darwin" ]]; then
+  echo "    Apple Silicon 検出 → Metal GPU サポート付きでビルド（数分かかります）"
+  CMAKE_ARGS="-DGGML_METAL=on" pip install llama-cpp-python --no-cache-dir
+else
+  pip install llama-cpp-python --no-cache-dir
+fi
+
 pip install -e ".[dev]"
 echo "    Python環境: OK"
 

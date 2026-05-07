@@ -799,6 +799,48 @@ def mock_chat_response_stream(
     yield from llm.mock_stream(response)
 
 
+def _build_chat_system_prompt(mode: str, findings: list[dict], draft: str) -> str:
+    """実 LLM チャット用のシステムプロンプトを構築する。"""
+    if mode == "legal":
+        findings_lines = []
+        for i, f in enumerate(findings, 1):
+            findings_lines.append(
+                f"リスク#{i}: {f['article']} [{f['risk']}]\n"
+                f"  問題: {f['issue'][:100]}\n"
+                f"  根拠: {f['legal_basis']}"
+            )
+        findings_summary = "\n".join(findings_lines)
+        draft_excerpt = draft[:800] if draft else "（ドラフト未生成）"
+        return (
+            "あなたは企業法務を専門とする弁護士アシスタントです。\n"
+            "以下の業務委託契約書の下請法レビュー結果を踏まえて、\n"
+            "ユーザーの質問に日本語で具体的・実務的に回答してください。\n"
+            "代替条文を求められた場合は法的に正確な条文文言（条番号・項番号付き）で提示し、\n"
+            "簡潔に要点をまとめてください。繰り返しは避けてください。\n\n"
+            f"【検出された下請法違反リスク（番号で参照可能）】\n{findings_summary}\n\n"
+            f"【分析レポート冒頭】\n{draft_excerpt}"
+        )
+    else:
+        findings_lines = []
+        for i, f in enumerate(findings, 1):
+            findings_lines.append(
+                f"リスク#{i}: No.{f['no']} {f['date']} ¥{f['amt']:,} "
+                f"{f['counterparty'][:20]} [{f['risk']}]\n"
+                f"  問題: {'; '.join(f['issues'])[:100]}"
+            )
+        findings_summary = "\n".join(findings_lines)
+        draft_excerpt = draft[:800] if draft else "（ドラフト未生成）"
+        return (
+            "あなたは公認会計士・税理士のアシスタントです。\n"
+            "以下の交際費税務リスク分析結果を踏まえて、\n"
+            "ユーザーの質問に日本語で具体的・実務的に回答してください。\n"
+            "税務処理・根拠法令・必要書類について詳しく説明してください。\n"
+            "繰り返しは避け、簡潔に要点をまとめてください。\n\n"
+            f"【検出された税務リスク（番号で参照可能）】\n{findings_summary}\n\n"
+            f"【質問状冒頭】\n{draft_excerpt}"
+        )
+
+
 def chat_loop(
     mode: str,
     findings: list[dict],
@@ -806,6 +848,10 @@ def chat_loop(
     llm: LLMEngine,
 ) -> None:
     """レポート生成後の対話チャットループ。Rustホストブリッジと双方向IPCで通信する。"""
+    # 実 LLM 使用時は会話履歴を保持してマルチターン対話を実現
+    chat_history: list[dict] = []
+    system_prompt = _build_chat_system_prompt(mode, findings, draft)
+
     # READYトークンを送信してRustにチャット受付開始を通知
     sys.stdout.write(READY_TOKEN)
     sys.stdout.flush()
@@ -829,8 +875,34 @@ def chat_loop(
             sys.stdout.flush()
             continue
 
-        # 回答をストリーミング出力
-        for token in mock_chat_response_stream(question, mode, findings, llm):
+        # ── 回答をストリーミング出力 ──────────────────────────────
+        if llm.is_mock:
+            # モックモード: キーワードルーティング
+            token_iter = mock_chat_response_stream(question, mode, findings, llm)
+        else:
+            # 実 LLM モード: 会話履歴付きで推論
+            chat_history.append({"role": "user", "content": question})
+            messages = [{"role": "system", "content": system_prompt}] + chat_history
+            # llm._llm は llama_cpp.Llama インスタンス
+            def _real_stream():
+                full_response = []
+                for chunk in llm._llm.create_chat_completion(
+                    messages=messages,
+                    max_tokens=768,
+                    temperature=0.3,
+                    repeat_penalty=1.2,
+                    top_p=0.9,
+                    stream=True,
+                ):
+                    token = chunk["choices"][0].get("delta", {}).get("content", "")
+                    if token:
+                        full_response.append(token)
+                        yield token
+                # 会話履歴にアシスタント回答を追加
+                chat_history.append({"role": "assistant", "content": "".join(full_response)})
+            token_iter = _real_stream()
+
+        for token in token_iter:
             sys.stdout.write(token)
             sys.stdout.flush()
 
@@ -871,7 +943,8 @@ def run_llm_phase(
     else:
         # 実LLM: findingsを整形してプロンプトに渡す
         findings_summary = "\n".join(
-            f"- {f.get('article', f['date'])} [{f['risk']}]: {'; '.join(f.get('issues', [f.get('issue', '')]))}"
+            f"- {f.get('article', f.get('date', '?'))} [{f['risk']}]: "
+            f"{'; '.join(f.get('issues', [f.get('issue', '')]))}"
             for f in findings
         )
         if mode == "accounting":

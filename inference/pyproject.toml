@@ -4,12 +4,17 @@ version = "0.1.0"
 description = "Python inference pipeline for External AI Brain (prototype)"
 requires-python = ">=3.11"
 dependencies = [
-    "pymupdf>=1.24",           # PDF解析
-    "llama-cpp-python>=0.2",   # ローカルLLM推論
-    "rich>=13",                # CLI表示
-    "typer>=0.12",             # CLIフレームワーク
-    "cryptography>=42",        # AES-GCM暗号化
-    "pydantic>=2",             # データバリデーション
+    "pymupdf>=1.24",                    # PDF解析
+    "rich>=13",                         # CLI表示
+    "typer>=0.12",                      # CLIフレームワーク
+    "cryptography>=42",                 # AES-GCM暗号化
+    "pydantic>=2",                      # データバリデーション
+    "sentence-transformers>=2.7",       # ローカルRAG埋め込み
+    "numpy>=1.26",                      # 行列演算
+    "huggingface-hub>=0.23",            # モデルダウンロード
+    # llama-cpp-python は Apple Silicon では Metal GPU ビルドが必要なため
+    # setup.sh 経由で CMAKE_ARGS="-DGGML_METAL=on" pip install を実行すること
+    # "llama-cpp-python>=0.2",
 ]
 
 [project.optional-dependencies]
