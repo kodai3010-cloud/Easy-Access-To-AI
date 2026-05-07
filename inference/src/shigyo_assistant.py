@@ -30,6 +30,7 @@ SRC = Path(__file__).parent
 sys.path.insert(0, str(SRC))
 from rag_engine import LocalRAG, chunk_text  # noqa: E402
 from llm_engine import LLMEngine, stream_print  # noqa: E402
+from document_loader import extract_text  # noqa: E402
 
 DATA_DIR = Path(__file__).parents[2] / "data" / "input"
 INDEX_DIR = Path(__file__).parents[2] / "data" / "rag_index"
@@ -1017,10 +1018,18 @@ def main(
 
         rows_raw: list[dict] = []
         row_texts: list[str] = []
-        with open(csv_path, encoding="utf-8-sig") as f:
-            for row in csv.DictReader(f):
-                rows_raw.append(row)
-                row_texts.append(" | ".join(f"{k}: {v}" for k, v in row.items()))
+        ext = csv_path.suffix.lower()
+        if ext in (".pdf", ".jpg", ".jpeg", ".png"):
+            # PDF/画像: OCR/抽出したテキストをそのまま RAG に投入
+            raw_text = extract_text(csv_path)
+            row_texts = chunk_text(raw_text)
+            # ルールベース解析は空のまま（テキスト解析は LLM チャットで対応）
+        else:
+            # CSV: 通常のパース
+            with open(csv_path, encoding="utf-8-sig") as f:
+                for row in csv.DictReader(f):
+                    rows_raw.append(row)
+                    row_texts.append(" | ".join(f"{k}: {v}" for k, v in row.items()))
 
         rag.add_texts(row_texts, [csv_path.name] * len(row_texts))
 
@@ -1042,7 +1051,7 @@ def main(
                 console.print(f"[red]エラー: {p} が見つかりません。先に generate_shigyo_data.py を実行してください。[/red]")
                 raise typer.Exit(1)
 
-        keiyaku_text = keiyaku_path.read_text(encoding="utf-8")
+        keiyaku_text = extract_text(keiyaku_path)
         law_text = law_path.read_text(encoding="utf-8")
 
         for chunks_text, src in [(keiyaku_text, keiyaku_path.name), (law_text, law_path.name)]:

@@ -5,6 +5,8 @@ description = "Python inference pipeline for External AI Brain (prototype)"
 requires-python = ">=3.11"
 dependencies = [
     "pymupdf>=1.24",                    # PDF解析
+    "pytesseract>=0.3",                 # OCR（画像→テキスト）
+    "Pillow>=10",                       # 画像前処理
     "rich>=13",                         # CLI表示
     "typer>=0.12",                      # CLIフレームワーク
     "cryptography>=42",                 # AES-GCM暗号化

@@ -301,9 +301,10 @@ fn validate_extension(path: &Path, mode: &str) -> Result<()> {
         .unwrap_or("")
         .to_lowercase();
 
+    // PDF・画像は両モード共通で受け入れる（Step 10: ドキュメントパイプライン）
     let allowed: &[&str] = match mode {
-        "accounting" => &["csv"],
-        "legal"      => &["txt", "text", "md"],
+        "accounting" => &["csv", "pdf", "jpg", "jpeg", "png"],
+        "legal"      => &["txt", "text", "md", "pdf", "jpg", "jpeg", "png"],
         _            => &[],
     };
 
