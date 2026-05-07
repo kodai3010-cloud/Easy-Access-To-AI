@@ -12,6 +12,7 @@ External AI Brain — 士業向けAI監査・レビューアシスタント
 from __future__ import annotations
 
 import csv
+import os
 import re
 import sys
 from datetime import datetime
@@ -763,7 +764,9 @@ def main(
     console.print("[dim]RAGインデックスを構築中...[/dim]")
 
     if mode == "accounting":
-        csv_path = DATA_DIR / "kosaihi_meisai.csv"
+        # Rust host-bridge から環境変数経由でファイルパスを受け取る
+        _env_file = os.environ.get("EXTERNAL_AI_INPUT_FILE")
+        csv_path = Path(_env_file) if _env_file else DATA_DIR / "kosaihi_meisai.csv"
         if not csv_path.exists():
             console.print(f"[red]エラー: {csv_path} が見つかりません。先に generate_shigyo_data.py を実行してください。[/red]")
             raise typer.Exit(1)
@@ -785,7 +788,9 @@ def main(
         print_accounting_findings(findings)
 
     else:  # legal
-        keiyaku_path = DATA_DIR / "gyomu_itaku_keiyaku.txt"
+        # Rust host-bridge から環境変数経由でファイルパスを受け取る
+        _env_file = os.environ.get("EXTERNAL_AI_INPUT_FILE")
+        keiyaku_path = Path(_env_file) if _env_file else DATA_DIR / "gyomu_itaku_keiyaku.txt"
         law_path = DATA_DIR / "shitauke_ho_gaiyou.txt"
 
         for p in (keiyaku_path, law_path):
