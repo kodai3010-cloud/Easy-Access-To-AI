@@ -34,6 +34,10 @@ from llm_engine import LLMEngine, stream_print  # noqa: E402
 DATA_DIR = Path(__file__).parents[2] / "data" / "input"
 INDEX_DIR = Path(__file__).parents[2] / "data" / "rag_index"
 
+# 双方向IPCプロトコル: Rustホストへのチャット開始シグナル
+# NULバイト(0x00)はUTF-8マルチバイト列・ANSIエスケープ(ESC=0x1B)に出現しないため安全
+READY_TOKEN = "\x00READY\x00\n"
+
 app = typer.Typer(add_completion=False)
 console = Console(width=100)
 
@@ -672,12 +676,178 @@ def build_legal_analysis(findings: list[dict]) -> str:
 
 # ── LLM フェーズの表示 ──────────────────────────────────────
 
+# ═══════════════════════════════════════════════════════════
+# チャットループ（Step 8: 双方向IPC）
+# ═══════════════════════════════════════════════════════════
+
+def mock_chat_response_stream(
+    question: str,
+    mode: str,
+    findings: list[dict],
+    llm: LLMEngine,
+):
+    """質問キーワードに応じたモック回答をストリームするジェネレータ。"""
+    q = question.strip()
+
+    if mode == "legal":
+        if any(kw in q for kw in ["3番目", "第7条", "返品"]):
+            detail = _LEGAL_CLAUSE_DETAILS["第7条"]
+            response = (
+                f"【第7条 — {detail['title']}】の修正条文をご提示します。\n\n"
+                f"{detail['alternative']}\n\n"
+                f"【交渉のポイント】\n{detail['negotiation']}"
+            )
+        elif any(kw in q for kw in ["1番目", "第3条", "支払", "期日"]):
+            detail = _LEGAL_CLAUSE_DETAILS["第3条"]
+            response = (
+                f"【第3条 — {detail['title']}】の修正条文をご提示します。\n\n"
+                f"{detail['alternative']}\n\n"
+                f"【交渉のポイント】\n{detail['negotiation']}"
+            )
+        elif any(kw in q for kw in ["2番目", "第5条", "減額", "一方的"]):
+            detail = _LEGAL_CLAUSE_DETAILS["第5条"]
+            response = (
+                f"【第5条 — {detail['title']}】の修正条文をご提示します。\n\n"
+                f"{detail['alternative']}\n\n"
+                f"【交渉のポイント】\n{detail['negotiation']}"
+            )
+        elif any(kw in q for kw in ["4番目", "第8条", "協賛"]):
+            detail = _LEGAL_CLAUSE_DETAILS["第8条"]
+            response = (
+                f"【第8条 — {detail['title']}】の修正条文をご提示します。\n\n"
+                f"{detail['alternative']}\n\n"
+                f"【交渉のポイント】\n{detail['negotiation']}"
+            )
+        elif any(kw in q for kw in ["全体", "まとめ", "優先", "サマリ"]):
+            response = (
+                "本契約書の修正優先順位は以下の通りです。\n\n"
+                "【最優先 — 下請法違反（行政指導・勧告リスク）】\n"
+                "1. 第3条: 支払期日90日 → 60日以内に短縮\n"
+                "2. 第5条: 一方的減額条項を削除\n"
+                "3. 第7条: 検収後180日返品条項を削除\n"
+                "4. 第8条: 協賛金強制条項を削除\n\n"
+                "【次優先 — 民法・独禁法リスク】\n"
+                "5. 第4条: IP権帰属に相当対価条項を追記\n"
+                "6. 第12条: 解除通知期間を甲乙対称（各30〜60日）に修正\n\n"
+                "交渉が難航する場合、公正取引委員会『下請かけこみ寺』\n"
+                "（0570-030-168）への相談も有効です。"
+            )
+        else:
+            finding_list = "\n".join(
+                f"  #{i} [{f['risk']}] {f['article']}: {f['issue'][:60]}…"
+                for i, f in enumerate(findings, 1)
+            )
+            response = (
+                "ご質問ありがとうございます。\n\n"
+                "本契約書で検出された下請法リスクの一覧:\n"
+                f"{finding_list}\n\n"
+                "「第X条の修正条文を教えて」のように条番号を指定いただくと、\n"
+                "具体的な代替条文と交渉ポイントをご提示できます。"
+            )
+    else:  # accounting
+        if any(kw in q for kw in ["クラブ", "バー", "風俗", "深夜", "接待"]):
+            response = (
+                "クラブ・バー等の風俗営業への支出について補足します。\n\n"
+                "【税務上の取り扱い】\n"
+                "風俗営業等規制法上の「性風俗関連特殊営業」への支出は\n"
+                "接待交際費として損金算入できません。\n"
+                "一般のクラブ・バーは一律否認ではありませんが、\n"
+                "業務関連性の立証責任が重く、税務調査での否認リスクが高い項目です。\n\n"
+                "【推奨対応】\n"
+                "・業務目的・商談内容を接待記録票に詳細記載\n"
+                "・相手方の名刺・氏名・役職を保存\n"
+                "・業務関連性が明確でない場合は損金不算入処理を推奨"
+            )
+        elif any(kw in q for kw in ["ゴルフ", "golf"]):
+            response = (
+                "ゴルフ接待費の税務処理について説明します。\n\n"
+                "【原則】\n"
+                "ゴルフのプレー代（グリーンフィー・キャディー費等）は\n"
+                "租税特別措置法上の交際費控除計算において別途検討が必要です。\n"
+                "接待飲食費（食事代）は別途明細で計上することを推奨します。\n\n"
+                "【対応策】\n"
+                "・プレー代と食事代を領収書で分離して保存\n"
+                "・接待目的・参加者を接待記録票に記載\n"
+                "・接待相手との業務上の関連（受注・商談等）を書面化"
+            )
+        elif any(kw in q for kw in ["取引先不明", "不明", "領収書"]):
+            response = (
+                "取引先不明の高額交際費について補足します。\n\n"
+                "【法的要件】\n"
+                "法人税基本通達9-7-15により、交際費の記録には以下が必要です:\n"
+                "・支出の相手方の名称・所在地・代表者氏名\n"
+                "・支出の目的（業務関連性）\n"
+                "・支出の年月日・金額\n\n"
+                "【対応策】\n"
+                "記録が取れない場合、税務調査で否認されるリスクが極めて高く、\n"
+                "重加算税（35〜40%）の対象となる可能性もあります。\n"
+                "早急に接待記録票の整備を行ってください。"
+            )
+        else:
+            risk_summary = "、".join(
+                f"No.{f['no']}({f['risk']})" for f in findings[:5]
+            )
+            response = (
+                f"ご質問ありがとうございます。\n\n"
+                f"今回の分析では {len(findings)} 件のリスクを検出しました\n"
+                f"（{risk_summary} 等）。\n\n"
+                "詳細についてお知りになりたい取引番号や\n"
+                "リスク項目（クラブ・ゴルフ・取引先不明・社員旅行等）を\n"
+                "指定してご質問ください。"
+            )
+
+    yield from llm.mock_stream(response)
+
+
+def chat_loop(
+    mode: str,
+    findings: list[dict],
+    draft: str,
+    llm: LLMEngine,
+) -> None:
+    """レポート生成後の対話チャットループ。Rustホストブリッジと双方向IPCで通信する。"""
+    # READYトークンを送信してRustにチャット受付開始を通知
+    sys.stdout.write(READY_TOKEN)
+    sys.stdout.flush()
+
+    while True:
+        try:
+            line = sys.stdin.readline()
+        except (EOFError, KeyboardInterrupt):
+            break
+
+        if not line:
+            break
+
+        question = line.strip()
+
+        if question.lower() in ("exit", "quit", "終了", "q"):
+            break
+
+        if not question:
+            sys.stdout.write(READY_TOKEN)
+            sys.stdout.flush()
+            continue
+
+        # 回答をストリーミング出力
+        for token in mock_chat_response_stream(question, mode, findings, llm):
+            sys.stdout.write(token)
+            sys.stdout.flush()
+
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+
+        # 次の質問を受け付ける準備ができたことをRustに通知
+        sys.stdout.write(READY_TOKEN)
+        sys.stdout.flush()
+
+
 def run_llm_phase(
     mode: str,
     findings: list[dict],
     llm: LLMEngine,
     output_dir: Path,
-) -> None:
+) -> str:
     """RAG+ルールの結果をLLMに渡してプロ文書をストリーミング生成する。"""
     console.print()
     console.print(Rule("[bold]LLM 生成フェーズ[/bold]", style="green"))
@@ -733,6 +903,7 @@ def run_llm_phase(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(full_text, encoding="utf-8")
     console.print(f"\n[dim]ドラフト保存: {out_path}[/dim]")
+    return full_text
 
 
 # ═══════════════════════════════════════════════════════════
@@ -812,19 +983,24 @@ def main(
         findings = analyze_keiyaku(keiyaku_text, law_text)
         print_legal_findings(findings)
 
+    # ── LLM エンジン初期化（チャットループでも使用するため常に生成）───
+    model_path: Path | None = None
+    if model_file:
+        model_path = MODEL_DIR / model_file
+    else:
+        gguf_files = sorted(MODEL_DIR.glob("*.gguf"))
+        if gguf_files:
+            model_path = gguf_files[0]
+
+    llm = LLMEngine(model_path=model_path)
+    draft = ""
+
     # ── LLM フェーズ ─────────────────────────────────────
     if not no_llm:
-        model_path: Path | None = None
-        if model_file:
-            model_path = MODEL_DIR / model_file
-        else:
-            # models/ 内の最初のGGUFを自動検出
-            gguf_files = sorted(MODEL_DIR.glob("*.gguf"))
-            if gguf_files:
-                model_path = gguf_files[0]
+        draft = run_llm_phase(mode, findings, llm, OUTPUT_DIR)
 
-        llm = LLMEngine(model_path=model_path)
-        run_llm_phase(mode, findings, llm, OUTPUT_DIR)
+    # ── インタラクティブ チャットループ（双方向IPC）──────────
+    chat_loop(mode, findings, draft, llm)
 
 
 if __name__ == "__main__":

@@ -3,16 +3,22 @@
 //! Rust 製セキュア IPC ブリッジ。
 //! CLI 入力を検証し、Python 推論エンジンをサブプロセスとして安全に起動する。
 //! Python の stdout をバイト単位でリアルタイムに中継してストリーミング表示する。
+//! Step 8: 双方向 IPC — Python stdin/stdout を2スレッドで中継し、対話チャットを実現する。
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 // コンパイル時にワークスペースルートを埋め込む
-// CARGO_MANIFEST_DIR = <root>/host-bridge → parent = <root>
 const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
+
+// Python が送信するチャット開始シグナルトークン
+// NUL(0x00) は UTF-8 マルチバイト列・ANSI エスケープに出現しないため誤検知なし
+const READY_TOKEN: &[u8] = b"\x00READY\x00\n";
 
 // ─────────────────────────────────────────
 // CLI 定義
@@ -73,7 +79,6 @@ fn main() -> Result<()> {
     let input_file: Option<PathBuf> = match &args.file {
         None => None,
         Some(raw) => {
-            // 相対パスは CWD 基準で解決
             let abs = if raw.is_absolute() {
                 raw.clone()
             } else {
@@ -81,11 +86,9 @@ fn main() -> Result<()> {
                     .context("カレントディレクトリの取得失敗")?
                     .join(raw)
             };
-            // シンボリックリンク解決・存在確認
             let canonical = abs.canonicalize().with_context(|| {
                 format!("ファイルが見つかりません: {}", abs.display())
             })?;
-            // プロジェクトルート配下のみ許可（パストラバーサル防止）
             if !canonical.starts_with(&project_root) {
                 bail!(
                     "セキュリティエラー: プロジェクトルート外のファイルは指定できません\n  \
@@ -95,7 +98,6 @@ fn main() -> Result<()> {
                     canonical.display()
                 );
             }
-            // 拡張子チェック
             validate_extension(&canonical, &args.mode)?;
             Some(canonical)
         }
@@ -129,11 +131,12 @@ fn main() -> Result<()> {
     cmd.arg(&script)
         .arg("--mode")
         .arg(&args.mode)
+        // stdin:  パイプ経由でユーザー入力を Python に転送（Step 8）
+        .stdin(Stdio::piped())
         // stdout: パイプで取得してストリーミング中継
         .stdout(Stdio::piped())
         // stderr: 継承（Python の tracing 等は親に流す）
         .stderr(Stdio::inherit())
-        // 作業ディレクトリ = inference/（pyproject.toml / src/ の解決のため）
         .current_dir(project_root.join("inference"));
 
     if args.no_llm {
@@ -150,25 +153,27 @@ fn main() -> Result<()> {
 
     let mut child = cmd.spawn().context("Python サブプロセスの起動失敗")?;
 
-    // ── stdout をバイト単位でストリーミング中継 ───────────────────
     let child_stdout = child.stdout.take().expect("stdout pipe の取得失敗");
-    let mut reader = BufReader::new(child_stdout);
-    let mut buf = [0u8; 4096];
+    let child_stdin = child.stdin.take().expect("stdin pipe の取得失敗");
+    let child_stdin = Arc::new(Mutex::new(child_stdin));
 
-    {
-        let stdout = std::io::stdout();
-        let mut out = stdout.lock();
-        loop {
-            let n = reader.read(&mut buf).context("stdout 読み取りエラー")?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n]).context("stdout 書き込みエラー")?;
-            out.flush().context("stdout フラッシュエラー")?;
-        }
-    }
+    // ── Thread 1: Python stdout → ターミナル（READY_TOKEN 検出付き）─
+    let t1 = thread::spawn(move || {
+        relay_stdout(child_stdout);
+    });
 
-    // ── 終了コード確認 ─────────────────────────────────────────────
+    // ── Thread 2: ターミナル stdin → Python stdin ──────────────────
+    let t2 = {
+        let child_stdin = Arc::clone(&child_stdin);
+        thread::spawn(move || {
+            relay_stdin(child_stdin);
+        })
+    };
+
+    // Thread 1 の終了を待つ（Python プロセスが stdout を閉じたとき）
+    t1.join().ok();
+
+    // Python プロセスの終了コードを確認
     let status = child.wait().context("子プロセスの待機失敗")?;
     if !status.success() {
         let code = status.code().unwrap_or(-1);
@@ -176,7 +181,106 @@ fn main() -> Result<()> {
     }
 
     eprintln!("\n\x1b[1;32m[host-bridge] 処理完了。\x1b[0m");
-    Ok(())
+
+    // Thread 2 は stdin.read_line() でブロック中の可能性があるため強制終了
+    drop(t2);
+    std::process::exit(0);
+}
+
+// ─────────────────────────────────────────
+// Thread 1: Python stdout → ターミナル中継
+// ─────────────────────────────────────────
+
+fn relay_stdout(child_stdout: ChildStdout) {
+    let mut reader = BufReader::new(child_stdout);
+    let mut buf = [0u8; 1];
+    // READY_TOKEN 検出用バッファ: 0x00 を見たら蓄積開始
+    let mut pending: Vec<u8> = Vec::with_capacity(READY_TOKEN.len());
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let b = buf[0];
+
+                if pending.is_empty() && b != 0x00 {
+                    // 高速パス: トークン検出モードでなければ直接出力
+                    let so = std::io::stdout();
+                    let mut out = so.lock();
+                    out.write_all(&[b]).ok();
+                    out.flush().ok();
+                } else {
+                    // トークン検出モード: バッファに蓄積して照合
+                    pending.push(b);
+
+                    if READY_TOKEN.starts_with(&pending) {
+                        if pending.len() == READY_TOKEN.len() {
+                            // トークン完全一致 → "You: " プロンプトを表示
+                            let so = std::io::stdout();
+                            let mut out = so.lock();
+                            write!(out, "\n\x1b[1;32mYou\x1b[0m: ").ok();
+                            out.flush().ok();
+                            pending.clear();
+                        }
+                        // 部分一致: 引き続き蓄積
+                    } else {
+                        // 不一致: バッファ内容をそのまま出力してリセット
+                        let so = std::io::stdout();
+                        let mut out = so.lock();
+                        out.write_all(&pending).ok();
+                        out.flush().ok();
+                        pending.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────
+// Thread 2: ターミナル stdin → Python stdin 転送
+// ─────────────────────────────────────────
+
+fn relay_stdin(child_stdin: Arc<Mutex<ChildStdin>>) {
+    let stdin = std::io::stdin();
+    let locked = stdin.lock();
+
+    for line_result in locked.lines() {
+        match line_result {
+            Err(_) => break,
+            Ok(text) => {
+                let trimmed = text.trim().to_string();
+
+                // 終了コマンド
+                if trimmed.eq_ignore_ascii_case("exit")
+                    || trimmed.eq_ignore_ascii_case("quit")
+                    || trimmed == "終了"
+                    || trimmed == "q"
+                {
+                    if let Ok(mut child_in) = child_stdin.lock() {
+                        writeln!(child_in, "{}", trimmed).ok();
+                    }
+                    break;
+                }
+
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                // "Assistant: " プロンプトを表示してから Python に転送
+                {
+                    let so = std::io::stdout();
+                    let mut out = so.lock();
+                    write!(out, "\x1b[1;34mAssistant\x1b[0m: ").ok();
+                    out.flush().ok();
+                }
+
+                if let Ok(mut child_in) = child_stdin.lock() {
+                    writeln!(child_in, "{}", trimmed).ok();
+                }
+            }
+        }
+    }
 }
 
 // ─────────────────────────────────────────
@@ -184,7 +288,6 @@ fn main() -> Result<()> {
 // ─────────────────────────────────────────
 
 fn project_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR = <root>/host-bridge
     PathBuf::from(MANIFEST_DIR)
         .parent()
         .expect("プロジェクトルートの解決失敗")
