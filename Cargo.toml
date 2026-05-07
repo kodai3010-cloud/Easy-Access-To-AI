@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "host-bridge",
+    "device-firmware",
+]
+resolver = "2"

@@ -1,0 +1,33 @@
+[project]
+name = "external-ai-brain-inference"
+version = "0.1.0"
+description = "Python inference pipeline for External AI Brain (prototype)"
+requires-python = ">=3.11"
+dependencies = [
+    "pymupdf>=1.24",           # PDF解析
+    "llama-cpp-python>=0.2",   # ローカルLLM推論
+    "rich>=13",                # CLI表示
+    "typer>=0.12",             # CLIフレームワーク
+    "cryptography>=42",        # AES-GCM暗号化
+    "pydantic>=2",             # データバリデーション
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.4",
+    "mypy>=1.10",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
