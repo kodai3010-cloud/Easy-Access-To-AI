@@ -4,6 +4,7 @@ External AI Brain — 士業向けAI監査・レビューアシスタント
 使い方:
     python shigyo_assistant.py --mode accounting   # 交際費税務リスク分析
     python shigyo_assistant.py --mode legal        # 業務委託契約・下請法レビュー
+    python shigyo_assistant.py --mode accounting --no-llm  # LLMフェーズをスキップ
 
 依存:
     pip install sentence-transformers pandas rich typer numpy
@@ -27,6 +28,7 @@ from rich import box
 SRC = Path(__file__).parent
 sys.path.insert(0, str(SRC))
 from rag_engine import LocalRAG, chunk_text  # noqa: E402
+from llm_engine import LLMEngine, stream_print  # noqa: E402
 
 DATA_DIR = Path(__file__).parents[2] / "data" / "input"
 INDEX_DIR = Path(__file__).parents[2] / "data" / "rag_index"
@@ -370,10 +372,383 @@ def print_legal_findings(findings: list[dict]) -> None:
 # メインコマンド
 # ═══════════════════════════════════════════════════════════
 
+# ═══════════════════════════════════════════════════════════
+# LLMフェーズ — モックドラフト生成
+# ═══════════════════════════════════════════════════════════
+
+def _risk_title(f: dict) -> str:
+    """findingのキーワードから人間向けタイトルを返す。"""
+    issues = " ".join(f.get("issues", []))
+    if "取引先名が不明" in issues:
+        return "取引先が不明な高額支出"
+    if "クラブ" in issues or "バー" in issues or "風俗" in issues:
+        return "クラブ・バー等への支出（風俗営業の可能性）"
+    if "ゴルフ" in issues:
+        return "ゴルフ接待費"
+    if "旅行・宿泊" in issues or "社員旅行" in issues:
+        return "社員旅行費の科目誤り"
+    if "同日" in issues:
+        return "同日複数回の交際費計上"
+    if "切りよく" in issues:
+        return "金額・摘要が不明確な支出"
+    if "土曜" in issues or "曜日" in issues:
+        return "週末の接待支出"
+    return "交際費の記録不備"
+
+
+def _required_docs(f: dict) -> str:
+    issues = " ".join(f.get("issues", []))
+    docs: list[str] = ["・領収書の原本（店舗名・日時・金額が明記されたもの）"]
+    if "取引先名が不明" in issues:
+        docs += [
+            "・接待先の氏名・会社名・役職を記載した接待記録票またはメモ",
+            "・名刺のコピー（接待先の方のもの）",
+            "・接待後のメール・見積書等の業務関連書類",
+        ]
+    if "クラブ" in issues or "バー" in issues:
+        docs += [
+            "・接待の具体的な業務目的を記載した業務日報",
+            "・当日の商談記録・提案書等の業務関連書類",
+            "※ 業務関連性が確認できない場合、損金不算入処理をご検討ください",
+        ]
+    if "ゴルフ" in issues:
+        docs += [
+            "・ゴルフプレー代と食事代の内訳領収書",
+            "・接待相手との業務上の関連を示す書類（受注書・商談記録等）",
+        ]
+    if "旅行" in issues or "宿泊" in issues:
+        docs += [
+            "・旅行参加者の全員名簿（全社員が均等に参加していることの確認）",
+            "・旅行代理店・宿泊施設からの明細書",
+            "→ 福利厚生費への科目振替仕訳を起票してください",
+        ]
+    if "同日" in issues:
+        docs += [
+            "・一次会・二次会を通じた接待記録（1枚の接待管理票に統合）",
+            "・二次会参加者が一次会と同一かどうかの確認書",
+        ]
+    if "切りよく" in issues:
+        docs += [
+            "・現金出納帳との金額一致確認",
+            "・接待目的・参加者を記載した接待申請書または承認記録",
+        ]
+    return "\n  ".join(docs)
+
+
+def build_accounting_letter(findings: list[dict]) -> str:
+    """ルールエンジンの検出結果を元に顧問先への質問状ドラフトを生成する。"""
+    today = datetime.now().strftime("%Y年%m月%d日")
+    high = [f for f in findings if f["risk"] == "高"]
+    mid = [f for f in findings if f["risk"] == "中"]
+    targets = high + mid
+
+    items: list[str] = []
+    for i, f in enumerate(targets, 1):
+        title = _risk_title(f)
+        issues_text = "\n  ".join(f["issues"])
+        docs_text = _required_docs(f)
+        items.append(
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"■ 確認事項 {i}：{title}\n"
+            f"  取引日: {f['date']}　金額: ¥{f['amt']:,}　取引先: {f['counterparty'][:30]}\n\n"
+            f"  【リスクの説明】\n"
+            f"  {issues_text}\n\n"
+            f"  【ご提供いただきたい書類・ご確認事項】\n"
+            f"  {docs_text}\n"
+        )
+
+    items_text = "\n".join(items)
+    penalty_note = (
+        "【税務調査でのペナルティについて】\n"
+        "  万一、税務調査において交際費が否認された場合には、以下のコストが生じます。\n"
+        "  ・本税（法人税 約23.2%）\n"
+        "  ・過少申告加算税（10〜15%）または重加算税（隠蔽・仮装認定時: 35〜40%）\n"
+        "  ・延滞税（年利 約2.4〜8.7%、令和6年適用利率）\n"
+        "  記録の事前整備が最も効果的かつ低コストなリスクヘッジでございます。"
+    )
+
+    return (
+        f"\n{today}\n\n"
+        "株式会社〇〇\n"
+        "代表取締役社長 〇〇 〇〇 様\n\n"
+        "            税務リスクに関するご確認のお願い\n\n"
+        "拝啓　時下ますますご清栄のこととお喜び申し上げます。"
+        "平素より格別のご高配を賜り、厚く御礼申し上げます。\n\n"
+        "この度、貴社令和6年度の交際費につきまして税務リスク診断を実施いたしました。"
+        "その結果、税務調査において否認されるリスクが懸念される取引が"
+        f"{len(targets)}件確認されましたので、"
+        "事前の記録整備という観点から、下記の事項についてご確認・ご対応を"
+        "お願い申し上げます。\n\n"
+        "お忙しいところ誠に恐れ入りますが、何卒よろしくお願い申し上げます。\n\n"
+        "記\n\n"
+        f"{items_text}\n"
+        f"{penalty_note}\n\n"
+        "お手数をおかけして誠に恐れ入りますが、上記確認書類について、"
+        "2024年6月末日までにご送付いただけますと幸いでございます。\n"
+        "ご不明な点がございましたら、いつでもお気軽にご連絡ください。\n\n"
+        "                                                      敬具\n\n"
+        "────────────────────────────────────────\n"
+        "〇〇会計事務所・税理士法人\n"
+        "担当: 〇〇 〇〇（公認会計士・税理士）\n"
+        "TEL: 03-XXXX-XXXX　E-mail: info@xxxx-tax.co.jp\n"
+        "────────────────────────────────────────\n"
+    )
+
+
+# ── 法務モード用ドラフト ──────────────────────────────────
+
+_LEGAL_CLAUSE_DETAILS: dict[str, dict] = {
+    "第3条": {
+        "title": "委託料の支払期日",
+        "problem": (
+            "現行条項では「請求書受領月の翌月末日から起算して90日以内」と定められています。"
+            "しかし下請法第2条の2は、給付の受領日から60日以内に支払期日を設定することを"
+            "親事業者に義務付けています。90日という設定は最大30日間の違法な支払遅延を"
+            "内包しており、違反状態の継続により下請事業者（乙）が実質的な金利負担を強いられます。"
+        ),
+        "legal_basis": (
+            "下請代金支払遅延等防止法（下請法）第2条の2\n"
+            "  「親事業者は、下請代金の支払期日を給付を受領した日から起算して60日以内において、"
+            "できる限り短い期間内において定めなければならない。」\n"
+            "  ※ 60日超の設定は違法。公正取引委員会の行政指導・勧告の対象となります。"
+        ),
+        "alternative": (
+            "【修正案】\n"
+            "第3条（委託料の支払い）\n"
+            "2. 甲は、乙から請求書を受領した日の属する月の翌月末日（ただし、"
+            "給付の受領日から起算して60日以内とする）までに、"
+            "乙の指定する金融機関口座へ振込により委託料を支払うものとする。\n"
+            "3. 甲が前項の支払期日を経過して支払う場合、遅延日数に応じた"
+            "年14.6%（365日日割り）の遅延損害金を乙に支払うものとする。"
+        ),
+        "negotiation": (
+            "① 「60日が法定上限」と明示し、それ以上の交渉余地がないことを伝える\n"
+            "② さらに30〜45日払いへの短縮を要求し、60日を「妥協点」として位置づける\n"
+            "③ 遅延損害金条項（年14.6%）を必ず追加し、遅延時のペナルティを明確化する"
+        ),
+    },
+    "第5条": {
+        "title": "委託料の一方的減額",
+        "problem": (
+            "「甲が単独で判断した場合に最大50%まで一方的に減額できる」という条項は、"
+            "下請法第4条第1項第3号が禁止する「下請代金の減額」に直接該当します。"
+            "さらに判断基準を「甲が随時変更できる」とする点は、事実上いつでも"
+            "どんな理由でも減額できることを意味し、極めて悪質な条項です。"
+        ),
+        "legal_basis": (
+            "下請法第4条第1項第3号\n"
+            "  「親事業者が、下請事業者の責めに帰すべき理由がないのに、下請代金の額を減ずること。」\n"
+            "  ※ 本条の違反は公正取引委員会から勧告・企業名公表の対象となります。\n"
+            "独占禁止法第19条（優越的地位の濫用）も同時に問題となりえます。"
+        ),
+        "alternative": (
+            "【修正案】\n"
+            "第5条（成果物の品質基準と代金調整）\n"
+            "1. 成果物の品質基準は、個別発注書に甲乙双方が合意した仕様書をもって定める。\n"
+            "2. 成果物が仕様書の要件を充足しない場合、甲は乙に対し書面で"
+            "具体的な不適合内容を通知し、乙は通知受領後14日以内に修補を行うものとする。\n"
+            "3. 委託料の減額は、甲乙双方の書面による合意がある場合に限り、"
+            "かつ合理的な根拠が示された場合にのみ行うことができる。"
+        ),
+        "negotiation": (
+            "① 「下請法違反のため削除が必須」と明示し、代替案（修補義務）を提示する\n"
+            "② 品質基準を個別発注書で明確化することで甲の懸念を解消する\n"
+            "③ 「修補→協議→合意減額」という段階的プロセスを条文化することを提案する"
+        ),
+    },
+    "第7条": {
+        "title": "検収完了後の返品",
+        "problem": (
+            "「検収完了後180日以内に返品できる」という条項は、"
+            "下請法第4条第1項第4号が禁止する「返品」に該当します。"
+            "一度検収を完了した以上、乙に帰すべき理由がなければ返品は"
+            "絶対的に禁止されます。180日という長期間の返品権は、"
+            "事実上乙が長期間にわたり代金回収リスクを負い続けることを意味します。"
+        ),
+        "legal_basis": (
+            "下請法第4条第1項第4号\n"
+            "  「親事業者が、下請事業者の責めに帰すべき理由がないのに、"
+            "受け取った物を返品すること。」\n"
+            "  ※ 検収後の返品は「乙の責めに帰すべき理由」がある場合のみ許容されます。\n"
+            "    甲の都合による返品は、理由の如何を問わず禁止されます。"
+        ),
+        "alternative": (
+            "【修正案】\n"
+            "第7条（成果物の受領と瑕疵担保）\n"
+            "1. 甲は、成果物の受領後14日以内に検収を行い、その結果を乙に書面で通知する。\n"
+            "   通知がない場合、検収完了とみなす。\n"
+            "2. 検収完了後は、乙の責めに帰すべき隠れた瑕疵がある場合を除き、"
+            "返品は行わないものとする。\n"
+            "3. 瑕疵が発見された場合は、乙は無償で修補するか、代替品を提供するものとし、"
+            "乙の選択による。"
+        ),
+        "negotiation": (
+            "① 「検収後の返品は下請法上絶対禁止」と明示し、削除を求める\n"
+            "② 甲の品質懸念については「検収期間の延長（7日→14日）」で対応する\n"
+            "③ 瑕疵担保責任の範囲・期間（検収後1年等）を別途明確化し、甲の不安を除去する"
+        ),
+    },
+    "第8条": {
+        "title": "協賛金・負担金の強制徴収",
+        "problem": (
+            "乙（下請事業者）に委託料の5%相当の協賛金を義務付ける本条項は、"
+            "下請法第4条第2項第3号が禁止する「不当な経済上の利益の提供要請」に"
+            "明確に該当します。甲主催のイベントへの協賛は乙の自由意思によるべきであり、"
+            "契約条項として義務付けることは許されません。"
+        ),
+        "legal_basis": (
+            "下請法第4条第2項第3号\n"
+            "  「親事業者が、自己のために金銭、役務その他の経済上の利益を提供させること"
+            "によって、下請事業者の利益を不当に害すること。」\n"
+            "  ※ 公正取引委員会は、協賛金・値引き要求・従業員の無償派遣等を"
+            "    本号違反として過去多数の勧告を行っています。"
+        ),
+        "alternative": (
+            "【修正案】\n"
+            "第8条（削除 または 以下に全文置換）\n"
+            "第8条（任意協力）\n"
+            "甲が主催するイベント・セミナー等への協力は、乙が自主的に判断して行うものとし、"
+            "本契約上の義務を構成しない。乙が任意で協力を希望する場合の条件は、"
+            "その都度、甲乙の書面による個別合意によるものとする。"
+        ),
+        "negotiation": (
+            "① 「下請法第4条第2項第3号の明確な違反条項のため、削除が必須」と伝える\n"
+            "② 甲が協賛を希望する場合は「任意・書面合意」形式での代替案を提示する\n"
+            "③ 甲が削除に応じない場合は公正取引委員会への申告も視野に入れる旨を示唆する"
+        ),
+    },
+}
+
+
+def build_legal_analysis(findings: list[dict]) -> str:
+    """ルールエンジンの検出結果を元に法的解説・代替条項ドラフトを生成する。"""
+    today = datetime.now().strftime("%Y年%m月%d日")
+    sections: list[str] = []
+
+    seen: set[str] = set()
+    for f in findings:
+        art = f.get("article", "")
+        if art in seen:
+            continue
+        seen.add(art)
+        detail = _LEGAL_CLAUSE_DETAILS.get(art, {})
+        if not detail:
+            continue
+        sections.append(
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"■ {art}（{detail['title']}）\n\n"
+            f"【問題点】\n{detail['problem']}\n\n"
+            f"【法的根拠】\n{detail['legal_basis']}\n\n"
+            f"{detail['alternative']}\n\n"
+            f"【交渉のポイント】\n{detail['negotiation']}\n"
+        )
+
+    sections_text = "\n".join(sections)
+    return (
+        f"\n{today}\n\n"
+        "株式会社シグマソリューションズ（乙）御中\n\n"
+        "       業務委託基本契約書 下請法適合性レビュー報告書\n"
+        "       〜 法的リスク解説と代替条項提案 〜\n\n"
+        "本報告書は、株式会社オメガシステムとの間で締結予定の業務委託基本契約書について、"
+        "下請代金支払遅延等防止法（下請法）および関連法令の観点からレビューを行い、"
+        "問題のある条項の法的解説と修正案を提示するものです。\n\n"
+        "記\n\n"
+        f"{sections_text}\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "【最終所見】\n"
+        "本契約書には複数の下請法違反条項が含まれており、このまま締結した場合、"
+        "貴社（乙）は実質的に法律で保護されるべき権利を放棄することになります。\n"
+        "上記修正案をベースに交渉することを強くお勧めします。\n"
+        "甲が修正を拒否する場合は、公正取引委員会への申告（下請かけこみ寺: 0570-030-168）"
+        "も有効な選択肢です。\n\n"
+        "────────────────────────────────────────\n"
+        "〇〇法律事務所\n"
+        "担当: 〇〇 〇〇（弁護士 登録番号: 第XXXXX号）\n"
+        "TEL: 03-XXXX-XXXX　E-mail: info@xxxx-law.co.jp\n"
+        "────────────────────────────────────────\n"
+    )
+
+
+# ── LLM フェーズの表示 ──────────────────────────────────────
+
+def run_llm_phase(
+    mode: str,
+    findings: list[dict],
+    llm: LLMEngine,
+    output_dir: Path,
+) -> None:
+    """RAG+ルールの結果をLLMに渡してプロ文書をストリーミング生成する。"""
+    console.print()
+    console.print(Rule("[bold]LLM 生成フェーズ[/bold]", style="green"))
+
+    mode_label = {"accounting": "顧問先への質問状", "legal": "法的解説・代替条項提案書"}[mode]
+    backend_label = f"[dim]モック (高品質テンプレート)[/dim]" if llm.is_mock else f"[green]{llm.model_name}[/green]"
+
+    console.print(f"  モデル   : {backend_label}")
+    console.print(f"  生成文書 : [bold]{mode_label}[/bold]")
+    console.print(f"  ストリーミング出力 ↓\n")
+
+    # ─ ドラフト生成 or LLM呼び出し ─
+    if llm.is_mock:
+        if mode == "accounting":
+            draft_text = build_accounting_letter(findings)
+            system_p = "（モックモード: リスクデータから質問状を生成）"
+        else:
+            draft_text = build_legal_analysis(findings)
+            system_p = "（モックモード: 下請法違反データから報告書を生成）"
+        token_iter = llm.mock_stream(draft_text)
+    else:
+        # 実LLM: findingsを整形してプロンプトに渡す
+        findings_summary = "\n".join(
+            f"- {f.get('article', f['date'])} [{f['risk']}]: {'; '.join(f.get('issues', [f.get('issue', '')]))}"
+            for f in findings
+        )
+        if mode == "accounting":
+            system_p = (
+                "あなたは公認会計士・税理士のアシスタントです。"
+                "検出された交際費の税務リスクをもとに、顧問先の社長宛に"
+                "角が立たない丁寧な文体で質問状を日本語で作成してください。"
+                "具体的な日付・金額・問題点・必要書類を明記してください。"
+            )
+            user_p = f"以下の税務リスク検出結果をもとに質問状を作成してください:\n{findings_summary}"
+        else:
+            system_p = (
+                "あなたは企業法務専門の弁護士アシスタントです。"
+                "検出された下請法違反条項について、"
+                "法的根拠・リスクの説明・適法な代替条項・交渉ポイントを"
+                "日本語で詳しく解説してください。"
+            )
+            user_p = f"以下の下請法違反条項について法的解説と代替条項を作成してください:\n{findings_summary}"
+        token_iter = llm.stream(system_p, user_p, max_tokens=2500, temperature=0.25)
+
+    # ─ ストリーミング出力 & 保存 ─
+    console.print(Panel("", title=f"[green]{mode_label} — ストリーミング生成中...[/green]",
+                        border_style="green", padding=(0, 1)))
+    full_text = stream_print(token_iter)
+
+    # ファイル保存
+    out_name = f"{mode}_draft_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+    out_path = output_dir / out_name
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(full_text, encoding="utf-8")
+    console.print(f"\n[dim]ドラフト保存: {out_path}[/dim]")
+
+
+# ═══════════════════════════════════════════════════════════
+# メインコマンド
+# ═══════════════════════════════════════════════════════════
+
+MODEL_DIR = Path(__file__).parents[2] / "models"
+OUTPUT_DIR = Path(__file__).parents[2] / "data" / "output"
+
+
 @app.command()
 def main(
     mode: str = typer.Option("accounting", "--mode", "-m",
                               help="実行モード: accounting（会計）または legal（法務）"),
+    no_llm: bool = typer.Option(False, "--no-llm",
+                                 help="LLMフェーズをスキップしてルールベース分析のみ実行"),
+    model_file: str = typer.Option("", "--model", help="GGUFモデルファイル名 (models/ 以下)"),
 ) -> None:
     """士業向けAI監査・レビューアシスタントを実行する。"""
 
@@ -406,7 +781,6 @@ def main(
         chunks = rag.retrieve(QUERY, top_k=8)
         print_rag_status(rag, QUERY, chunks)
 
-        # ルールベース分析
         findings = analyze_kosaihi(rows_raw)
         print_accounting_findings(findings)
 
@@ -432,6 +806,20 @@ def main(
 
         findings = analyze_keiyaku(keiyaku_text, law_text)
         print_legal_findings(findings)
+
+    # ── LLM フェーズ ─────────────────────────────────────
+    if not no_llm:
+        model_path: Path | None = None
+        if model_file:
+            model_path = MODEL_DIR / model_file
+        else:
+            # models/ 内の最初のGGUFを自動検出
+            gguf_files = sorted(MODEL_DIR.glob("*.gguf"))
+            if gguf_files:
+                model_path = gguf_files[0]
+
+        llm = LLMEngine(model_path=model_path)
+        run_llm_phase(mode, findings, llm, OUTPUT_DIR)
 
 
 if __name__ == "__main__":
